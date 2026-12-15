@@ -291,7 +291,8 @@ public final class AzsignRenewalScheduler {
 
         // 4. Verify certificate strictly against identity and CA
         byte[] enrolledCa = Base64.getDecoder().decode(active.getString("ca_base64"));
-        if (!java.security.MessageDigest.isEqual(enrolledCa, payload.ca)) {
+        if (!java.security.MessageDigest.isEqual(enrolledCa, payload.ca)
+                && !isProductionReissue(active.optString("renewal_origin"), enrolledCa, payload.ca)) {
             throw new SecurityException("Renewal cannot replace the enrolled authority");
         }
         JSONObject enrolledProfile = active.getJSONObject("profile");
@@ -302,7 +303,7 @@ public final class AzsignRenewalScheduler {
         if (!sameProfile) {
             throw new SecurityException("Renewal cannot replace the enrolled gateway profile");
         }
-        X509Certificate renewedLeaf = identity.verifyCertificate(identityId, payload.certificate, enrolledCa);
+        X509Certificate renewedLeaf = identity.verifyCertificate(identityId, payload.certificate, payload.ca);
         byte[] previousCertificate = Base64.getDecoder().decode(active.getString("certificate_base64"));
         X509Certificate previousLeaf = parseCertificate(previousCertificate);
         if (java.security.MessageDigest.isEqual(previousCertificate, payload.certificate)) {
@@ -373,6 +374,22 @@ public final class AzsignRenewalScheduler {
             lastFailure = error.getClass().getSimpleName();
             scheduleRetry();
         }
+    }
+
+    // One-way reissue only. Both exact DER fingerprints were verified against
+    // the production root. A server response cannot add a new trusted key.
+    private static boolean isProductionReissue(String origin, byte[] previous, byte[] next) throws Exception {
+        if (!"https://app.azsign.com.br".equals(origin)) return false;
+        java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+        if (!"zCASAIkUoBMRrS2Fk1zl/JTxGQ90TtK72K7lbGNzSY0=".equals(Base64.getEncoder().encodeToString(sha.digest(previous)))
+                || !"+pIsd4aOp9j9ch+UBgbuo0/YtRYNojALj3fX41bKDNg=".equals(Base64.getEncoder().encodeToString(sha.digest(next)))) return false;
+        X509Certificate oldCa = parseCertificate(previous);
+        X509Certificate newCa = parseCertificate(next);
+        newCa.checkValidity();
+        return oldCa.getSubjectX500Principal().equals(newCa.getSubjectX500Principal())
+            && oldCa.getIssuerX500Principal().equals(newCa.getIssuerX500Principal())
+            && java.security.MessageDigest.isEqual(oldCa.getPublicKey().getEncoded(), newCa.getPublicKey().getEncoded())
+            && newCa.getNotAfter().after(oldCa.getNotAfter());
     }
 
     private static X509Certificate parseCertificate(byte[] der) throws Exception {

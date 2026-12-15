@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, cpSync } from 'nod
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 const deps = process.env.BC_TEST_DEPS;
 if (!deps) throw new Error('BC_TEST_DEPS directory required');
@@ -90,6 +91,32 @@ console.log('✓ Recovery after revocation, encrypted password boundary, durable
 // 4. Issue renewed leaf cert (serial 2)
 openssl('x509', '-req', '-in', 'request.pem', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-set_serial', '2', '-days', '2', '-extfile', 'client.ext', '-out', 'renewed_client.pem');
 openssl('x509', '-in', 'renewed_client.pem', '-outform', 'DER', '-out', 'renewed_client.der');
+
+// Compile an isolated test copy with a disposable pair of signed DER pins.
+openssl('req', '-x509', '-key', 'ca.key', '-out', 'next.pem', '-days', '4', '-subj', '/CN=Disposable test CA', '-addext', 'basicConstraints=critical,CA:TRUE');
+openssl('x509', '-in', 'next.pem', '-outform', 'DER', '-out', 'next.der');
+const rotation = join(work, 'rotation');
+cpSync(dir, rotation, {recursive: true});
+const nextDer = readFileSync(join(work, 'next.der'));
+const pin = der => createHash('sha256').update(der).digest('base64');
+const scheduler = 'AzsignRenewalScheduler.java';
+const testSource = readFileSync(join(import.meta.dirname, scheduler), 'utf8')
+  .replace('zCASAIkUoBMRrS2Fk1zl/JTxGQ90TtK72K7lbGNzSY0=', pin(caDer))
+  .replace('+pIsd4aOp9j9ch+UBgbuo0/YtRYNojALj3fX41bKDNg=', pin(nextDer));
+writeFileSync(join(work, scheduler), testSource);
+const rotatedClasses = join(work, 'rotated-classes');
+mkdirSync(rotatedClasses);
+execFileSync('javac', ['-cp', classpath, '-d', rotatedClasses, join(work, scheduler)]);
+const rotate = (scenario, authority) => execFileSync('java', ['-cp', rotatedClasses + ':' + classpath, 'RenewalTest',
+  scenario, rotation, id, join(work, 'renewed_client.der'), join(work, authority)], {encoding:'utf8'}).trim();
+const activePath = join(rotation, 'active.json');
+writeFileSync(activePath, JSON.stringify({...activeJson, renewal_origin: 'https://wl.invalid'}));
+assert.equal(rotate('test-replay', 'next.der'), 'rejected-verified');
+writeFileSync(activePath, JSON.stringify(activeJson));
+assert.equal(rotate('test-success', 'next.der'), 'success-verified');
+assert.equal(JSON.parse(readFileSync(activePath)).ca_base64, nextDer.toString('base64'));
+assert.equal(rotate('test-replay', 'ca.der'), 'rejected-verified');
+console.log('✓ Pinned issuer transition persists with same identity, one way only');
 
 // Test 1: Successful autonomous renewal with key retention and atomic persistence
 assert.equal(java('test-cancel', dir, id, join(work, 'renewed_client.der'), join(work, 'ca.der')).trim(), 'cancel-verified');
