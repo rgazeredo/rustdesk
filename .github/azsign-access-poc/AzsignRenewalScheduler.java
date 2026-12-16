@@ -376,20 +376,45 @@ public final class AzsignRenewalScheduler {
         }
     }
 
-    // One-way reissue only. Both exact DER fingerprints were verified against
-    // the production root. A server response cannot add a new trusted key.
+    // Only the public production trust anchor is bundled. Never accept a root from the wire.
+    private static final String PRODUCTION_ROOT = "MIIFcDCCA1igAwIBAgIUIhTqaqAigBTB9ZBABihvfxXAnfowDQYJKoZIhvcNAQELBQAwPjEPMA0GA1UECgwGQVpTaWduMSswKQYDVQQDDCJBWlNpZ24gUnVzdERlc2sgUGlsb3QgUm9vdCBDQSAyMDI2MB4XDTI2MDkyNjExMzA1NVoXDTM2MDkyMzExMzA1NVowPjEPMA0GA1UECgwGQVpTaWduMSswKQYDVQQDDCJBWlNpZ24gUnVzdERlc2sgUGlsb3QgUm9vdCBDQSAyMDI2MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvXcX410JeZYWqdlxcl5kAQQ6CzqGItFCxQzncTCcfZalgZTp9u/pHEUijmrDCwAez+QczlWMh9NfuUORTWJ0u5gh51ucMxgYT2GUWB3tkG0LgvSSbjSqOjspym/4HG4IZeixWq9eFFeJJqHtCBQymkJHg9uc+Yq+JRiI/xcgr3JcmyI/8nkfHbKCKlx7NzkANM6CCyFAj5D4s1IY3lVga1xq7qvCr4cYVdJPj50uacxG64QxESLvA9ie023KR87r4I9tRWYz2Nrx9Bs3vow0xlCIaunCCWFRn64OAV/v5sxh8/HCBQ8SEMya2uRYzjaJGDSi6ghxYyPNETGoVU0fQxRZAZ6D71lpKZXOT+7PLnq5qiCdqbu4mwbQ3l71lV+0mSltJCpolieI66Fb0oHCn1x/XYD2YYSXPAWPVYQvPeYuAGBqOGog0NxNpFDAFgootDd0nIVPWBOV3Riq2Owwputf0FsCMygbdXfsAgy0XeNVzyg53ERCPmTd2A4lbB1Ej1KIImKrRY42kWX5WbN2IQBLLwkpywu7xzk+Sp8VuW2bnNoV02JzdYCYLGm47kKtBuHY8BAY4k9XggC73UzwZHoYBOKOaJ2uZLuxznAFMyeAv6niBIfPuqALEmqLEWNionm8EtnuSJutaeewGiWes6ZLcCtVZDUSiZ6ui8ox6xcCAwEAAaNmMGQwHwYDVR0jBBgwFoAUE+Syql0/aCS0cnNieHC59E2Db1kwEgYDVR0TAQH/BAgwBgEB/wIBATAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFBPksqpdP2gktHJzYnhwufRNg29ZMA0GCSqGSIb3DQEBCwUAA4ICAQA1m/Tb9wkmX7HznMwI4DdYftFyoIAYj5Q1Gn1G0rfrglz9qJDtOBc7YgjuHsrT6jGcewZhw9c+8uyxdIULodZyJi1VMS880/TWiRbKItn/Qdno5IVL690ra4/ouSrdcT7CEJbwn2QN+btQ/oJ/QPUXbXKqZzTpxedLIgm/HZ6B4OiRRTdrY1YaJ6e/8wDuKoUji1LZvDVJHQ4CpYA4VdHn4OkwpDHpZgwNc08tiVafHqnVmHlid5wzFDKUafeBVcdYjokQWx48Isyq4UMKIrobuJQ9H7SlEWdv6YS8hwfDRhmF+Mf+WcgA9Y/7izhwpGv/dCpNUB/kUrBqbBK6rLjrY+v2B7Z5BPIY+IhWyHdyZjorLX3kSH+eOt2L6a1p2K4pS6d9MLxieWG2hac00v4M+J4z4zQ0RVe9P1yFI+4nmqDTNJwT5Y2v36w+pWcGFwPZQcgTiK4sH3QfW4C12oMSRD9cXL+Bbp36D+0GLEVrrpzGa49Q0fe0RApq6AL+8sqCZHOWcHgXAwWJwHHeUSxYyJixCmjZfe4lAFzpyUyoltlz8ow0pqHav67w1MaXKiwm2nqF1SwDbk9Fp2W6GDJ/rYXjffagoZIgwaQqlDRjQENUm+7aqznnPp3jUTJzjUCeFY43ZbGT/wdUN5MP9+TxTtg0+/dHaql73WG2UhMqsg==";
+
     private static boolean isProductionReissue(String origin, byte[] previous, byte[] next) throws Exception {
         if (!"https://app.azsign.com.br".equals(origin)) return false;
-        java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
-        if (!"zCASAIkUoBMRrS2Fk1zl/JTxGQ90TtK72K7lbGNzSY0=".equals(Base64.getEncoder().encodeToString(sha.digest(previous)))
-                || !"+pIsd4aOp9j9ch+UBgbuo0/YtRYNojALj3fX41bKDNg=".equals(Base64.getEncoder().encodeToString(sha.digest(next)))) return false;
+        try {
+            return validateProductionChain(previous, next);
+        } catch (java.security.GeneralSecurityException invalidChain) {
+            throw new SecurityException("Invalid replacement authority", invalidChain);
+        }
+    }
+
+    private static boolean validateProductionChain(byte[] previous, byte[] next) throws Exception {
+        X509Certificate root = parseCertificate(Base64.getDecoder().decode(PRODUCTION_ROOT));
         X509Certificate oldCa = parseCertificate(previous);
         X509Certificate newCa = parseCertificate(next);
+        root.checkValidity();
         newCa.checkValidity();
-        return oldCa.getSubjectX500Principal().equals(newCa.getSubjectX500Principal())
-            && oldCa.getIssuerX500Principal().equals(newCa.getIssuerX500Principal())
-            && java.security.MessageDigest.isEqual(oldCa.getPublicKey().getEncoded(), newCa.getPublicKey().getEncoded())
-            && newCa.getNotAfter().after(oldCa.getNotAfter());
+        // A previously enrolled CA may have expired while the device was offline.
+        oldCa.verify(root.getPublicKey());
+        if (!java.util.Arrays.equals(oldCa.getEncoded(), previous)
+                || !java.util.Arrays.equals(newCa.getEncoded(), next)
+                || !oldCa.getIssuerX500Principal().equals(root.getSubjectX500Principal())
+                || !newCa.getIssuerX500Principal().equals(root.getSubjectX500Principal())
+                || !oldCa.getSubjectX500Principal().equals(newCa.getSubjectX500Principal())
+                || oldCa.getBasicConstraints() != 0 || newCa.getBasicConstraints() != 0
+                || newCa.getKeyUsage() == null || !newCa.getKeyUsage()[5]
+                || newCa.getNotBefore().before(oldCa.getNotBefore())
+                || !newCa.getNotAfter().after(oldCa.getNotAfter())
+                || newCa.getNotAfter().after(root.getNotAfter())) return false;
+
+        java.security.cert.PKIXParameters params = new java.security.cert.PKIXParameters(
+            java.util.Collections.singleton(new java.security.cert.TrustAnchor(root, null)));
+        // Private offline root; no public CRL/OCSP endpoints. CMS enforces device revocation.
+        params.setRevocationEnabled(false);
+        java.security.cert.CertPath path = CertificateFactory.getInstance("X.509")
+            .generateCertPath(java.util.Collections.singletonList(newCa));
+        java.security.cert.CertPathValidator.getInstance("PKIX").validate(path, params);
+        return true;
     }
 
     private static X509Certificate parseCertificate(byte[] der) throws Exception {

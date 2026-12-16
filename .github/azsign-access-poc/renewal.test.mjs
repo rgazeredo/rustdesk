@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, cpSync } from 'nod
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+
 
 const deps = process.env.BC_TEST_DEPS;
 if (!deps) throw new Error('BC_TEST_DEPS directory required');
@@ -37,8 +37,21 @@ mkdirSync(dir);
 const openssl = (...args) => execFileSync('openssl', args, { cwd: work, stdio: ['ignore', 'pipe', 'pipe'] });
 const java = (...args) => execFileSync('java', ['-cp', classpath, 'RenewalTest', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
-// 1. Generate Disposable CA
-openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2', '-subj', '/CN=Disposable test CA', '-addext', 'basicConstraints=critical,CA:TRUE');
+// Test trust anchor and two generations of issuing CA.
+const root = name => openssl('req','-x509','-newkey','rsa:2048','-nodes','-keyout',name+'.key','-out',name+'.pem','-days','30','-subj','/CN=Test root','-addext','basicConstraints=critical,CA:TRUE');
+root('root');
+root('foreign');
+openssl('x509','-in','root.pem','-outform','DER','-out','root.der');
+openssl('req','-new','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','issuer.csr','-subj','/CN=Disposable test CA');
+writeFileSync(join(work,'issuer.ext'),'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n');
+const issue = (name, days, signer='root') => {
+  openssl('x509','-req','-in','issuer.csr','-CA',signer+'.pem','-CAkey',signer+'.key','-set_serial',String(days),'-days',String(days),'-extfile','issuer.ext','-out',name+'.pem');
+  openssl('x509','-in',name+'.pem','-outform','DER','-out',name+'.der');
+};
+issue('ca', 3);
+issue('next', 6);
+issue('future', 9);
+issue('wrong', 7, 'foreign');
 
 // 2. Prepare identity locally (generates key.der and CSR)
 const identityClasses = join(work, 'classes');
@@ -92,17 +105,13 @@ console.log('✓ Recovery after revocation, encrypted password boundary, durable
 openssl('x509', '-req', '-in', 'request.pem', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-set_serial', '2', '-days', '2', '-extfile', 'client.ext', '-out', 'renewed_client.pem');
 openssl('x509', '-in', 'renewed_client.pem', '-outform', 'DER', '-out', 'renewed_client.der');
 
-// Compile an isolated test copy with a disposable pair of signed DER pins.
-openssl('req', '-x509', '-key', 'ca.key', '-out', 'next.pem', '-days', '4', '-subj', '/CN=Disposable test CA', '-addext', 'basicConstraints=critical,CA:TRUE');
-openssl('x509', '-in', 'next.pem', '-outform', 'DER', '-out', 'next.der');
+// Replace only the trust anchor in a disposable test copy.
 const rotation = join(work, 'rotation');
 cpSync(dir, rotation, {recursive: true});
 const nextDer = readFileSync(join(work, 'next.der'));
-const pin = der => createHash('sha256').update(der).digest('base64');
 const scheduler = 'AzsignRenewalScheduler.java';
 const testSource = readFileSync(join(import.meta.dirname, scheduler), 'utf8')
-  .replace('zCASAIkUoBMRrS2Fk1zl/JTxGQ90TtK72K7lbGNzSY0=', pin(caDer))
-  .replace('+pIsd4aOp9j9ch+UBgbuo0/YtRYNojALj3fX41bKDNg=', pin(nextDer));
+  .replace(/PRODUCTION_ROOT = "[^"]+"/, 'PRODUCTION_ROOT = "' + readFileSync(join(work,'root.der')).toString('base64') + '"');
 writeFileSync(join(work, scheduler), testSource);
 const rotatedClasses = join(work, 'rotated-classes');
 mkdirSync(rotatedClasses);
@@ -113,10 +122,14 @@ const activePath = join(rotation, 'active.json');
 writeFileSync(activePath, JSON.stringify({...activeJson, renewal_origin: 'https://wl.invalid'}));
 assert.equal(rotate('test-replay', 'next.der'), 'rejected-verified');
 writeFileSync(activePath, JSON.stringify(activeJson));
+assert.equal(rotate('test-replay', 'wrong.der'), 'rejected-verified');
 assert.equal(rotate('test-success', 'next.der'), 'success-verified');
 assert.equal(JSON.parse(readFileSync(activePath)).ca_base64, nextDer.toString('base64'));
 assert.equal(rotate('test-replay', 'ca.der'), 'rejected-verified');
-console.log('✓ Pinned issuer transition persists with same identity, one way only');
+openssl('x509','-req','-in','request.pem','-CA','future.pem','-CAkey','ca.key','-set_serial','3','-days','4','-extfile','client.ext','-outform','DER','-out','future_client.der');
+assert.equal(execFileSync('java',['-cp',rotatedClasses+':'+classpath,'RenewalTest','test-success',rotation,id,join(work,'future_client.der'),join(work,'future.der')],{encoding:'utf8'}).trim(),'success-verified');
+assert.equal(JSON.parse(readFileSync(activePath)).ca_base64,readFileSync(join(work,'future.der')).toString('base64'));
+console.log('✓ Two issuer rotations, wrong root, rollback and foreign origin');
 
 // Test 1: Successful autonomous renewal with key retention and atomic persistence
 assert.equal(java('test-cancel', dir, id, join(work, 'renewed_client.der'), join(work, 'ca.der')).trim(), 'cancel-verified');
