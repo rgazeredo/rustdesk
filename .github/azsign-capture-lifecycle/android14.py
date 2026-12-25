@@ -6,13 +6,22 @@ app = Path(sys.argv[1]) / "flutter/android/app"
 main = app / "src/main"
 manifest = main / "AndroidManifest.xml"
 service = main / "kotlin/com/carriez/flutter_hbb/MainService.kt"
+audio = service.with_name("AudioRecordHandle.kt")
+sources = {path: path.read_text() for path in (app / "build.gradle", manifest, service, audio)}
+pending = sources.copy()
+states = set()
 
 
-def patch(path, old, new):
-    source = path.read_text()
-    if source.count(old) != 1:
+def patch(path, old, new, count=1):
+    source = sources[path]
+    # Some replacements include the old anchor, e.g. the base FGS permission.
+    if source.count(new) == count and old not in source.replace(new, ""):
+        states.add("final")
+    elif new not in source and source.count(old) == count and pending[path].count(old) == count:
+        states.add("original")
+        pending[path] = pending[path].replace(old, new)
+    else:
         raise SystemExit(f"Unexpected 1.4.9 source in {path.name}: {old.splitlines()[0]}")
-    path.write_text(source.replace(old, new))
 
 
 patch(app / "build.gradle", "targetSdkVersion 33", "targetSdkVersion 34")
@@ -151,3 +160,130 @@ patch(service, "        startForeground(DEFAULT_NOTIFY_ID, notification)", """  
         } else {
             startForeground(DEFAULT_NOTIFY_ID, notification)
         }""")
+
+# A recorder object alone does not mean that capture has started.
+patch(audio, "    private var audioRecordStat = false", "    @Volatile private var audioRecordStat = false")
+patch(audio, "        if (minBufferSize == 0) {", "        if (minBufferSize <= 0) {")
+patch(audio, """    fun startAudioRecorder() {
+        checkAudioReader()
+        if (audioReader != null && audioRecorder != null && minBufferSize != 0) {
+            try {
+                FFI.setFrameRawEnable("audio", true)
+                audioRecorder!!.startRecording()
+                audioRecordStat = true
+                audioThread = thread {
+                    while (audioRecordStat) {
+                        audioReader!!.readSync(audioRecorder!!)?.let {
+                            FFI.onAudioFrameUpdate(it)
+                        }
+                    }
+                    // let's release here rather than onDestroy to avoid threading issue
+                    audioRecorder?.release()
+                    audioRecorder = null
+                    minBufferSize = 0
+                    FFI.setFrameRawEnable("audio", false)
+                    Log.d(logTag, "Exit audio thread")
+                }
+            } catch (e: Exception) {
+                Log.d(logTag, "startAudioRecorder fail:$e")
+            }
+        } else {
+            Log.d(logTag, "startAudioRecorder fail")
+        }
+    }""", """    fun startAudioRecorder(): Boolean {
+        val recorder = audioRecorder ?: return false
+        try {
+            checkAudioReader()
+            val reader = checkNotNull(audioReader)
+            check(minBufferSize > 0)
+            recorder.startRecording()
+            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            audioRecordStat = true
+            FFI.setFrameRawEnable("audio", true)
+            audioThread = thread {
+                try {
+                    while (audioRecordStat) {
+                        reader.readSync(recorder)?.let { FFI.onAudioFrameUpdate(it) }
+                    }
+                } finally {
+                    releaseRecorder(recorder)
+                }
+            }
+            return true
+        } catch (error: Exception) {
+            releaseRecorder(recorder)
+            Log.e(logTag, "Audio recording did not start", error)
+            return false
+        }
+    }
+
+    private fun releaseRecorder(recorder: AudioRecord) {
+        audioRecordStat = false
+        audioRecorder = null
+        audioReader = null
+        minBufferSize = 0
+        FFI.setFrameRawEnable("audio", false)
+        recorder.release()
+    }""")
+patch(audio, "if (it.getAudioSource() == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {",
+      """if (audioRecordStat && it.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                it.getAudioSource() == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {""")
+patch(audio, "        startAudioRecorder()\n        return true", "        return startAudioRecorder()", count=2)
+
+# A failed projection must be retired before MainActivity can ask for fresh consent.
+patch(service, """        surface = createSurface()
+
+        if (useVP9) {
+            startVP9VideoRecorder(mediaProjection!!)
+        } else {
+            startRawVideoRecorder(mediaProjection!!)
+        }""", """        val attached = try {
+            surface = createSurface()
+            if (useVP9) {
+                startVP9VideoRecorder(mediaProjection!!)
+            } else {
+                startRawVideoRecorder(mediaProjection!!)
+            }
+            surface?.isValid == true && virtualDisplay?.surface === surface
+        } catch (error: RuntimeException) {
+            Log.w(logTag, "Could not attach projection display", error)
+            false
+        }
+        if (!attached) {
+            releaseProjection()
+            if (Build.VERSION.SDK_INT >= 29) createForegroundNotification()
+            checkMediaPermission()
+            return false
+        }""")
+patch(service, """        try {
+            virtualDisplay?.let {
+                it.resize(SCREEN_INFO.width, SCREEN_INFO.height, SCREEN_INFO.dpi)
+                it.setSurface(s)
+            } ?: let {
+                virtualDisplay = mp.createVirtualDisplay(
+                    "RustDeskVD",
+                    SCREEN_INFO.width, SCREEN_INFO.height, SCREEN_INFO.dpi, VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    s, null, null
+                )
+            }
+        } catch (e: SecurityException) {
+            Log.w(logTag, "createOrSetVirtualDisplay: got SecurityException, re-requesting confirmation");
+            // This initiates a prompt dialog for the user to confirm screen projection.
+            requestMediaProjection()
+        }""", """        virtualDisplay?.let {
+            it.resize(SCREEN_INFO.width, SCREEN_INFO.height, SCREEN_INFO.dpi)
+            it.setSurface(s)
+        } ?: let {
+            virtualDisplay = mp.createVirtualDisplay(
+                "RustDeskVD",
+                SCREEN_INFO.width, SCREEN_INFO.height, SCREEN_INFO.dpi, VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                s, null, null
+            )
+        }""")
+patch(service, "        surface?.release()", "        surface?.release()\n        surface = null")
+
+if len(states) != 1:
+    raise SystemExit("Mixed Android 14 patch state, no files changed")
+if states == {"original"}:
+    for path, source in pending.items():
+        path.write_text(source)
